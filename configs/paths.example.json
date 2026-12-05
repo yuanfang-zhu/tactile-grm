@@ -1,5 +1,5 @@
 {
-  "model": "/path/to/models/Qwen3-VL-8B-Instruct",
+  "model": "/path/to/models/RoboBrain2.0-3B",
   "origin_dataset": "/path/to/datasets/origindata_rd1_multimodal_pairs_v1",
   "tactile_dataset": "/path/to/datasets/origindata_tactile_visual_pairs_v1",
   "experiment_root": "/path/to/experiments/tactile-grm",

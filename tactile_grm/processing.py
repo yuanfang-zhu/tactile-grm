@@ -110,17 +110,10 @@ class GRMCollator:
             rotation = rotation_matrix_to_6d(state["wrist_rotation_matrix"])
         pose = prepare_pose(state["joints_3d"], rotation, state["detected"], self.pose_scale_m)
         tactile = prepare_tactile(state["force_values"], state["force_valid"], self.force_scale_mn)
-        paths = state["images"]
-        if len(paths) != 2:
-            raise ValueError("Each state must supply head_left and head_right image paths")
-        images = []
-        for path in paths:
-            if isinstance(path, Image.Image):
-                images.append(path.convert("RGB"))
-            else:
-                with Image.open(self.root / path) as image:
-                    images.append(image.convert("RGB"))
-        return pose, tactile, images
+        if "image" not in state:
+            raise ValueError("Each state must supply one head_left image")
+        image = self._image(state["image"])
+        return pose, tactile, image
 
     def __call__(self, records):
         texts, images, poses, touches, targets, answers = [], [], [], [], [], []
@@ -139,13 +132,12 @@ class GRMCollator:
                 content.extend([{"type": "text", "text": title + ":"}, {"type": "image", "image": img}])
                 images.append(img)
             for key, title in (("p", "BEFORE"), ("q", "AFTER")):
-                pose, touch, state_images = self._state(record[key])
+                pose, touch, state_image = self._state(record[key])
                 record_poses.append(pose)
                 record_touches.append(touch)
-                content.append({"type": "text", "text": title + " (left view, right view):"})
-                for img in state_images:
-                    content.append({"type": "image", "image": img})
-                images.extend(state_images)
+                content.append({"type": "text", "text": title + " (head_left view):"})
+                content.append({"type": "image", "image": state_image})
+                images.append(state_image)
                 tokens = SENSOR_TOKENS if self.use_tactile else SENSOR_TOKENS[:2]
                 content.append({"type": "text", "text": "".join(tokens)})
             content.append({"type": "text", "text":

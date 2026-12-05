@@ -12,7 +12,7 @@
   },
   "sampling": {
     "strategy": "stratified_without_replacement",
-    "train_samples": 200000,
+    "train_samples": 100000,
     "validation_samples": 3000
   },
   "manifest_root": "/data4tb/yuanfang/datasets/my_robot_dataset/v1/manifests"

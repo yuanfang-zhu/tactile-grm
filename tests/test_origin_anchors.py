@@ -1,5 +1,6 @@
 import unittest
 from types import SimpleNamespace
+import numpy as np
 import pyarrow as pa
 from tactile_grm.origin_data import OriginPairs
 
@@ -32,3 +33,19 @@ class ReferenceTests(unittest.TestCase):
         data.reader.episodes[99]['task_index']=8
         with self.assertRaisesRegex(ValueError,'Reference task'):
             data[0]
+
+    def test_query_state_keeps_exactly_one_head_left_view(self):
+        data=OriginPairs.__new__(OriginPairs)
+        state=dict(
+            P_t=dict(hand_joints_camera_m=np.zeros((2,21,3),np.float32),
+                     hand_wrist_rotation_camera=np.zeros((2,3,3),np.float32),
+                     hand_mask=np.ones(2,bool)),
+            T_mask=np.ones((7,2,5),bool),T_t=np.ones((7,2,5),np.float32),
+            V_t=[dict(view='observation.images.head_right',identity='right'),
+                 dict(view='observation.images.head_left',identity='left')])
+        data.reader=SimpleNamespace(state=lambda episode,frame:state)
+        data._image=lambda view:view['identity']
+        self.assertEqual(data._state(1,2)['image'],'left')
+        state['V_t'].append(dict(view='observation.images.head_left',identity='duplicate'))
+        with self.assertRaisesRegex(ValueError,'exactly one head_left'):
+            data._state(1,2)

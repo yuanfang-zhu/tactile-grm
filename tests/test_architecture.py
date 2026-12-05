@@ -1,41 +1,41 @@
 import copy
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import torch
-from transformers import Qwen3VLConfig, Qwen3VLModel, Qwen3VLForConditionalGeneration
+from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
 from tactile_grm.model import TactileGRM
 from tactile_grm.processing import prepare_pose, prepare_tactile, rotation_matrix_to_6d, hop_label, tactile_window
 
 
 def tiny_model():
-    config = Qwen3VLConfig(
-        text_config={"vocab_size": 128, "hidden_size": 64, "intermediate_size": 128,
-                     "num_hidden_layers": 3, "num_attention_heads": 4,
-                     "num_key_value_heads": 2, "head_dim": 16,
-                     "rope_scaling": {"rope_type": "default", "mrope_section": [2, 3, 3],
-                                      "mrope_interleaved": True}},
+    config = Qwen2_5_VLConfig(
+        vocab_size=128, hidden_size=64, intermediate_size=128,
+        num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2,
+        rope_scaling={"rope_type": "default", "mrope_section": [2, 3, 3]},
         vision_config={"depth": 3, "hidden_size": 32, "intermediate_size": 64,
                        "num_heads": 4, "out_hidden_size": 64, "patch_size": 2,
                        "temporal_patch_size": 1, "spatial_merge_size": 2,
-                       "num_position_embeddings": 16, "deepstack_visual_indexes": [0, 1, 2]},
+                       "window_size": 8, "fullatt_block_indexes": [0, 1, 2],
+                       "tokens_per_second": 2},
         image_token_id=90, video_token_id=91, vision_start_token_id=88, vision_end_token_id=89,
     )
     config._attn_implementation = "eager"
-    return TactileGRM(Qwen3VLForConditionalGeneration(config), [101, 102, 103])
+    return TactileGRM(Qwen2_5_VLForConditionalGeneration(config), [101, 102, 103])
 
 
 def fixture():
     image = [88, 90, 90, 90, 90, 89]
-    state = image + image + [101, 102, 103]
+    state = image + [101, 102, 103]
     ids = torch.tensor([[5] + image + image + state + [6] + state + [20, 21, 80]])
     labels = torch.full_like(ids, -100)
     labels[:, -3:] = ids[:, -3:]
     return {"input_ids": ids, "attention_mask": torch.ones_like(ids),
             "pose": torch.randn(1, 2, 138), "tactile": torch.randn(1, 2, 7, 10),
-            "pixel_values": torch.randn(6 * 16, 12),
-            "image_grid_thw": torch.tensor([[1, 4, 4]] * 6), "labels": labels}
+            "pixel_values": torch.randn(4 * 16, 12),
+            "image_grid_thw": torch.tensor([[1, 4, 4]] * 4), "labels": labels}
 
 
 def last_logits(model, batch):
@@ -51,7 +51,7 @@ class ArchitectureTests(unittest.TestCase):
         torch.set_num_threads(2)
 
     def test_published_conditional_checkpoint_loads_exact_pretrained_weights(self):
-        native = Qwen3VLForConditionalGeneration(tiny_model().backbone.config)
+        native = Qwen2_5_VLForConditionalGeneration(tiny_model().backbone.config)
         class Tokenizer:
             def add_special_tokens(self, *args, **kwargs):
                 return 0
@@ -69,7 +69,7 @@ class ArchitectureTests(unittest.TestCase):
                 torch.testing.assert_close(tensor, expected[key], rtol=0, atol=0, msg=key)
             torch.testing.assert_close(loaded.lm_head.weight, native.lm_head.weight, rtol=0, atol=0)
 
-    def test_real_qwen_multimodal_backward_frozen_stage1(self):
+    def test_stage1_trains_text_embedding_and_sensors_only(self):
         model, batch = tiny_model(), fixture()
         model.train()
         self.assertFalse(model.backbone.training)
@@ -82,8 +82,12 @@ class ArchitectureTests(unittest.TestCase):
             grads = [p.grad for p in module.parameters()]
             self.assertTrue(all(g is not None and torch.isfinite(g).all() for g in grads))
             self.assertGreater(sum(g.abs().sum().item() for g in grads), 0)
-        self.assertTrue(all(p.grad is None for p in model.backbone.parameters()))
-        self.assertTrue(all(p.grad is None for p in model.lm_head.parameters()))
+        embedding = model.backbone.get_input_embeddings().weight
+        self.assertIsNotNone(embedding.grad)
+        self.assertGreater(embedding.grad.abs().sum(), 0)
+        self.assertTrue(all(p.grad is None for p in model.backbone.visual.parameters()))
+        self.assertTrue(all(p.grad is None for p in model.backbone.language_model.parameters()
+                            if p is not embedding))
 
     def test_left_and_right_padding_and_batch(self):
         model, batch = tiny_model().eval(), fixture()
@@ -100,7 +104,7 @@ class ArchitectureTests(unittest.TestCase):
             combined = {k: v.repeat((2,) + (1,) * (v.ndim - 1)) for k, v in batch.items()}
             torch.testing.assert_close(last_logits(model,combined), expected.repeat(2,1), atol=1e-6, rtol=1e-5)
 
-    def test_sensor_and_deepstack_effect(self):
+    def test_sensor_and_vision_effect(self):
         model, batch = tiny_model().eval(), fixture()
         with torch.no_grad():
             base = last_logits(model,batch)
@@ -108,38 +112,48 @@ class ArchitectureTests(unittest.TestCase):
                 changed = dict(batch)
                 changed[key] = batch[key] + 3
                 self.assertGreater((last_logits(model,changed) - base).abs().max().item(), 1e-8)
-            native = model.backbone.get_image_features
-            def without_deepstack(*args, **kwargs):
-                features, stack = native(*args, **kwargs)
-                return features, [torch.zeros_like(x) for x in stack]
-            model.backbone.get_image_features = without_deepstack
-            self.assertGreater((last_logits(model,batch) - base).abs().max().item(), 1e-8)
 
-    def test_stage2_lora_and_checkpoint_roundtrip(self):
+    def test_stage2_full_finetuning_and_checkpoint_roundtrip(self):
         model, batch = tiny_model(), fixture()
-        base_state = copy.deepcopy(model.backbone.state_dict())
-        head_state = copy.deepcopy(model.lm_head.state_dict())
-        model.configure_stage(2, lora_rank=4)
+        model.configure_stage(2)
         model.train()
+        self.assertTrue(model.backbone.visual.training)
         self.assertTrue(model.backbone.language_model.training)
         model(**batch).loss.backward()
         trained = [(n, p) for n, p in model.backbone.named_parameters() if p.requires_grad]
         self.assertTrue(trained)
-        self.assertTrue(all("language_model" in n and "lora_" in n for n, _ in trained))
-        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0 for _, p in trained))
-        self.assertTrue(all(p.grad is None for p in model.backbone.visual.parameters()))
+        self.assertTrue(all(p.grad is not None and p.grad.abs().sum() > 0 for _, p in trained))
+        self.assertTrue(any(p.grad is not None and p.grad.abs().sum() > 0
+                            for p in model.backbone.visual.parameters()))
         optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
         optimizer.step()
         model.eval()
         with tempfile.TemporaryDirectory() as directory:
             model.save_checkpoint(directory)
+            self.assertTrue((Path(directory) / "full_model" / "config.json").exists())
             restored = tiny_model()
-            restored.backbone.load_state_dict(base_state)
-            restored.lm_head.load_state_dict(head_state)
             restored.load_checkpoint(directory)
+            self.assertEqual(restored.stage, 2)
             restored.eval()
             with torch.no_grad():
                 torch.testing.assert_close(last_logits(restored,batch), last_logits(model,batch))
+
+    def test_stage1_checkpoint_restores_text_embedding_and_sensors(self):
+        model, batch = tiny_model(), fixture()
+        model(**batch).loss.backward()
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3)
+        optimizer.step()
+        expected_embedding = model.backbone.get_input_embeddings().weight.detach().clone()
+        expected_pose = copy.deepcopy(model.pose_encoder.state_dict())
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_checkpoint(directory)
+            restored = tiny_model()
+            metadata = restored.load_checkpoint(directory)
+            self.assertEqual(metadata["stage"], 1)
+            torch.testing.assert_close(restored.backbone.get_input_embeddings().weight,
+                                       expected_embedding)
+            for key, value in restored.pose_encoder.state_dict().items():
+                torch.testing.assert_close(value, expected_pose[key])
 
     def test_checkpointing_preserves_sensor_gradients(self):
         model, batch = tiny_model(), fixture()
@@ -221,7 +235,7 @@ class ArchitectureTests(unittest.TestCase):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory)/'grm_config.json').write_text(json.dumps({'format_version':1}))
-            with self.assertRaisesRegex(ValueError,'Legacy regression'):
+            with self.assertRaisesRegex(ValueError,'Legacy or non-RoboBrain'):
                 tiny_model().load_checkpoint(directory)
 
 

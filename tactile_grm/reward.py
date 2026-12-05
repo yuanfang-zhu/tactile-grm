@@ -25,13 +25,13 @@ def incremental_delta(progress, hop):
 
 def validate_state(state):
     """Anchors used as BEFORE observations must include real sensor data."""
-    required = {"images", "joints_3d", "detected", "force_values", "force_valid"}
+    required = {"image", "joints_3d", "detected", "force_values", "force_valid"}
     if not isinstance(state, dict) or not required <= state.keys():
         raise ValueError(f"A complete state requires {sorted(required)}")
     if "wrist_rotation_6d" not in state and "wrist_rotation_matrix" not in state:
         raise ValueError("State requires wrist rotation")
-    if len(state["images"]) != 2:
-        raise ValueError("State requires [head_left, head_right] images")
+    if state["image"] is None:
+        raise ValueError("State requires one head_left image")
 
 
 class GRMReward:
@@ -63,8 +63,8 @@ class GRMReward:
         self.start = copy.deepcopy(start)
         self.goal = copy.deepcopy(goal)
         self.previous = self.start
-        self.s0_image = copy.deepcopy(start["images"][0] if s0_image is None else s0_image)
-        self.sm_image = copy.deepcopy(goal["images"][0] if sm_image is None else sm_image)
+        self.s0_image = copy.deepcopy(start["image"] if s0_image is None else s0_image)
+        self.sm_image = copy.deepcopy(goal["image"] if sm_image is None else sm_image)
         self.incremental_progress = 0.0
         self.progress = 0.0
         self.step_index = 0

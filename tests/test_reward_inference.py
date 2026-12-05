@@ -1,4 +1,4 @@
-"""Real Qwen processor + scripted generation tests; no claim of model accuracy."""
+"""Real RoboBrain processor + scripted generation tests; no claim of accuracy."""
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,8 +42,8 @@ class RewardInferenceTests(unittest.TestCase):
         except RuntimeError as exc:
             raise unittest.SkipTest(str(exc)) from exc
         if not base.exists():
-            raise unittest.SkipTest("Integration requires the installed Qwen processor")
-        cls.processor = AutoProcessor.from_pretrained(base, local_files_only=True,
+            raise unittest.SkipTest("Integration requires the installed RoboBrain processor")
+        cls.processor = AutoProcessor.from_pretrained(base, local_files_only=True, use_fast=False,
                                                       min_pixels=1024, max_pixels=4096)
         cls.processor.tokenizer.add_special_tokens({"additional_special_tokens": SENSOR_TOKENS},
                                                    replace_additional_special_tokens=False)
@@ -60,7 +60,7 @@ class RewardInferenceTests(unittest.TestCase):
                 reward.reset(task=record["task"], start=record["p"], goal=record["q"])
                 result = reward.step(record["q"])
                 self.assertAlmostEqual(result["progress"], .5)
-                self.assertEqual(sum(len(b["image_grid_thw"]) for b in model.batches), 18)
+                self.assertEqual(sum(len(b["image_grid_thw"]) for b in model.batches), 12)
                 touches = torch.cat([b["tactile"] for b in model.batches])
                 torch.testing.assert_close(touches[:, 0, 0, 0], torch.tensor([.1, .1, .5]))
                 torch.testing.assert_close(touches[:, 1, 0, 0], torch.tensor([.5, .5, .5]))

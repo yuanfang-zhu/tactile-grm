@@ -26,9 +26,12 @@ class GRMPairPredictor:
     def from_checkpoint(cls, checkpoint, *, model_path=None, **kwargs):
         checkpoint = Path(checkpoint)
         metadata = json.loads((checkpoint / "grm_config.json").read_text())
-        if metadata.get("format_version") != 2:
-            raise ValueError("Legacy regression checkpoint; use a score-text v2 checkpoint")
-        processor = AutoProcessor.from_pretrained(checkpoint / "processor", local_files_only=True)
+        if (metadata.get("format_version") != 4
+                or metadata.get("backbone_model_type") != "qwen2_5_vl"
+                or metadata.get("camera_view") != "head_left"):
+            raise ValueError("Use a v4 monocular RoboBrain full-fine-tuning checkpoint")
+        processor = AutoProcessor.from_pretrained(checkpoint / "processor", local_files_only=True,
+                                                 use_fast=False)
         dtype = torch.bfloat16 if str(kwargs.get("device", "cuda:0")).startswith("cuda") else torch.float32
         model = TactileGRM.from_pretrained(model_path or metadata["base_model_path"], processor,
                                          use_tactile=metadata.get("use_tactile", True),

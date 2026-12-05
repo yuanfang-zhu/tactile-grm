@@ -9,7 +9,7 @@ from tactile_grm.config import PROJECT_ROOT, load_project_paths
 
 PATHS=load_project_paths()
 ROOT=PROJECT_ROOT
-RUNS=PATHS.experiment_root/'origin_anchored_score_v2'
+RUNS=PATHS.experiment_root/'origin_robobrain_monocular_full_v4'
 PY=str(PATHS.python)
 PROTOCOL=PATHS.protocol
 
@@ -38,9 +38,11 @@ def main():
                 '--master_addr=127.0.0.1',f'--master_port={port}','--module','train.train_origin',
                 '--modality',mod,'--stage',str(stage),'--manifest',str(PROTOCOL/f'stage{stage}_train.parquet'),
                 '--val-manifest',str(PROTOCOL/f'stage{stage}_val.parquet'),'--output',str(output),
-                '--limit','16','--smoke','--save-every','1']
+                '--limit','16','--smoke','--global-batch-size','8',
+                '--max-steps','1','--min-steps','1','--eval-every','1',
+                '--val-loss-samples','8']
             if stage==2:
-                checkpoint=(RUNS/f'smoke_{mod}/stage1/latest_checkpoint.txt').read_text().strip()
+                checkpoint=(RUNS/f'smoke_{mod}/stage1/best_checkpoint.txt').read_text().strip()
                 command+=['--init-checkpoint',checkpoint]
         output.mkdir(parents=True,exist_ok=True)
         if (output/'launch.json').exists():raise RuntimeError(f'Already launched {output}')

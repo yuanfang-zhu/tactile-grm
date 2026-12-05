@@ -32,20 +32,20 @@ class ProcessorTests(unittest.TestCase):
         except RuntimeError as exc:
             raise unittest.SkipTest(str(exc)) from exc
         if not base.exists():
-            raise unittest.SkipTest('Integration tests require the installed Qwen processor')
-        cls.processor = AutoProcessor.from_pretrained(base,local_files_only=True,
+            raise unittest.SkipTest('Integration tests require the installed RoboBrain processor')
+        cls.processor = AutoProcessor.from_pretrained(base,local_files_only=True,use_fast=False,
                                                      min_pixels=1024,max_pixels=4096)
         cls.processor.tokenizer.add_special_tokens({'additional_special_tokens':SENSOR_TOKENS},
                                                    replace_additional_special_tokens=False)
 
-    def test_six_images_assistant_mask_padding_and_no_target_leak(self):
+    def test_four_images_assistant_mask_padding_and_no_target_leak(self):
         with tempfile.TemporaryDirectory() as directory:
             records = make_fixture(Path(directory))
             records.append(dict(records[0],task='Move it.',hop=-.25))
             for side in ('left','right'):
                 self.processor.tokenizer.padding_side=side
                 batch=GRMCollator(self.processor,directory)(records)
-                self.assertEqual(batch['image_grid_thw'].shape,(12,3))
+                self.assertEqual(batch['image_grid_thw'].shape,(8,3))
                 for i,score in enumerate(('+50.0%','-25.0%')):
                     text=self.processor.tokenizer.decode(batch['labels'][i][batch['labels'][i].ne(-100)])
                     self.assertEqual(text,f'<score>{score}</score><|im_end|>')

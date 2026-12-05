@@ -193,11 +193,11 @@ def main():
     for kind in KINDS:
         audit[kind]=tag(V1 if kind in KINDS[:3] else V2,kind,ep2split)
         write_json(OUT/'pair_split_counts.json',audit)
-    manifest(1,'train',200000,[.6,.3,.1])
-    manifest(2,'train',200000,[.25,.25,.5])
+    manifest(1,'train',100000,[.6,.3,.1])
+    manifest(2,'train',100000,[.25,.25,.5])
     for stage in [1,2]: manifest(stage,'val',3000,[1/3]*3)
     write_json(OUT/'protocol.json',dict(seed=SEED,experiments=['V+P','V+P+T'],
-        samples_per_stage=200000,exclude_mismatch_zero_pair_ids=BAD_ZERO,
+        samples_per_stage=100000,exclude_mismatch_zero_pair_ids=BAD_ZERO,
         model=str(PATHS.model),
         stage1_weights=[.6,.3,.1],stage2_weights=[.25,.25,.5],
         stage1_standard_buckets=['long'],stage2_standard_buckets=['short','medium'],

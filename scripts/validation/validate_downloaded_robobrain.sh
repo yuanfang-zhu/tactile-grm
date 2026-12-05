@@ -2,7 +2,7 @@
 set -euo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$project_root"
-job_dir="${1:?usage: validate_downloaded_qwen.sh DOWNLOAD_JOB_DIR [OUTPUT_DIR]}"
+job_dir="${1:?usage: validate_downloaded_robobrain.sh DOWNLOAD_JOB_DIR [OUTPUT_DIR]}"
 default_output="$(python3 -c 'import json; from pathlib import Path; c=json.load(open("configs/paths.local.json")); print(Path(c["experiment_root"])/"model-validation")')"
 output_dir="${2:-$default_output}"
 mkdir -p "$output_dir"
@@ -27,7 +27,7 @@ export MKL_NUM_THREADS=4
 export CUDA_VISIBLE_DEVICES=0
 printf '%s\n' verifying_weights > "$output_dir/validation.status"
 "$python_bin" -m scripts.validation.verify_download --sha256 --report "$output_dir/download_report.json"
-printf '%s\n' testing_8b_forward_backward > "$output_dir/validation.status"
+printf '%s\n' testing_3b_forward_backward > "$output_dir/validation.status"
 "$python_bin" -m scripts.validation.smoke_test --fixture-dir tests/synthetic_fixture --report "$output_dir/smoke_report.json"
 printf '%s\n' testing_checkpoint_reload > "$output_dir/validation.status"
 "$python_bin" -m eval.predict_pairs --checkpoint tests/synthetic_fixture/stage2-checkpoint \
@@ -45,6 +45,6 @@ predictions = [json.loads(line)["generated_text"] for line in Path(
 assert predictions == report["generated_text"], (predictions, report["generated_text"])
 report["checkpoint_reload"] = "passed"
 report_path.write_text(json.dumps(report, indent=2) + "\n")
-print("8B generation checkpoint reload verified")
+print("RoboBrain 3B generation checkpoint reload verified")
 PY
 printf '%s\n' completed > "$output_dir/validation.status"

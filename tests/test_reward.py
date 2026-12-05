@@ -7,7 +7,7 @@ from tactile_grm.reward import GRMReward
 
 
 def state(name):
-    return dict(images=[name + "_left.png", name + "_right.png"],
+    return dict(image=name + "_left.png",
                 joints_3d=[[[0.0] * 3 for _ in range(21)] for _ in range(2)],
                 wrist_rotation_6d=[[1, 0, 0, 0, 1, 0]] * 2, detected=[True, True],
                 force_values=[[[100.0] * 5 for _ in range(2)] for _ in range(7)],
@@ -41,7 +41,7 @@ class RewardTests(unittest.TestCase):
         wrapper.step(state("one"))
         wrapper.step(state("two"))
         second = predictor.calls[1]
-        self.assertEqual([x["p"]["images"][0] for x in second],
+        self.assertEqual([x["p"]["image"] for x in second],
                          ["one_left.png", "start_left.png", "goal_left.png"])
         for pair in second:
             self.assertEqual(pair["q"], state("two"))
@@ -50,7 +50,7 @@ class RewardTests(unittest.TestCase):
             self.assertIn("force_values", pair["p"])
             self.assertNotIn("hop", pair)
         with self.assertRaises(ValueError):
-            wrapper.reset(task="Task", start=state("start"), goal={"images": ["goal.png"]})
+            wrapper.reset(task="Task", start=state("start"), goal={"image": "goal.png"})
 
     def test_exact_progress_reconstruction_with_regression_and_boundaries(self):
         # Ground-truth global progress sequence: 0 -> .4 -> .7 -> .2 -> 0 -> 1 -> 1.

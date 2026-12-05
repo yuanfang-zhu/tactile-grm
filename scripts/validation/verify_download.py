@@ -19,9 +19,10 @@ def main():
         raise RuntimeError("Download still contains incomplete files")
     index = json.loads((root / "model.safetensors.index.json").read_text())
     config = json.loads((root / "config.json").read_text())
-    assert config["model_type"] == "qwen3_vl"
-    assert config["text_config"]["hidden_size"] == 4096
-    assert config["vision_config"]["out_hidden_size"] == 4096
+    assert config["model_type"] == "qwen2_5_vl"
+    assert config["architectures"] == ["Qwen2_5_VLForConditionalGeneration"]
+    assert config["hidden_size"] == 2048
+    assert config["vision_config"]["out_hidden_size"] == 2048
     found, shards = set(), []
     for filename in sorted(set(index["weight_map"].values())):
         path = root / filename
@@ -52,7 +53,7 @@ def main():
     for filename in ("tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "chat_template.json"):
         assert (root / filename).is_file(), filename
     report = {"status": "verified", "model": str(root), "model_type": config["model_type"],
-              "text_hidden_size": 4096, "shards": shards, "total_tensors": len(found),
+              "text_hidden_size": 2048, "shards": shards, "total_tensors": len(found),
               "total_weight_file_bytes": sum(item["size_bytes"] for item in shards)}
     Path(args.report).write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

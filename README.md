@@ -1,4 +1,4 @@
-# Tactile-GRM：参考图锚定 + 生成式 hop（v2）
+# Tactile-GRM：RoboBrain 单目参考锚定 + 生成式 hop（v4）
 
 服务器代码：`/data4tb/yuanfang/reproductions/tactile-grm`
 
@@ -22,9 +22,9 @@
 所有命令从项目根目录通过 `python -m ...` 运行。完整约定见
 `docs/project_layout.md`，数据设计见 `dataset/README.md`。
 
-2026-11-21 更新：按 Robo-Dopamine 的输入/输出方式加入参考起始、完成图，
-移除额外的 `Linear → Tanh` 回归头，保留 Qwen 原生词表输出头，生成 score 文本。
-这是接口对齐；基座仍为 Qwen3-VL，并继续使用已有位姿、触觉编码器。
+2026-12-06 更新：基座切换为本地 `RoboBrain2.0-3B` 权重。视觉协议统一为
+`head_left` 单目：参考起点、参考终点、BEFORE、AFTER 各一张，共四张图。
+模型保留 RoboBrain 原生词表输出头并生成 score 文本，继续使用位姿和触觉编码器。
 
 ## 输入与融合
 
@@ -32,33 +32,34 @@
 任务说明
 REFERENCE START — head_left image (task just starting): [s0 图]
 REFERENCE END — head_left image (task fully completed): [sm 图]
-BEFORE: [左图] [右图] [pose_p_0] [pose_p_1] [tactile_p]
-AFTER:  [左图] [右图] [pose_q_0] [pose_q_1] [tactile_q]
+BEFORE: [head_left 图] [pose_p_0] [pose_p_1] [tactile_p]
+AFTER:  [head_left 图] [pose_q_0] [pose_q_1] [tactile_q]
 hop 定义与输出格式要求
-    ↓ Qwen 原生 chat template / 图像展开
-六张图 → 冻结的 ViT / Merger / DeepStack
+    ↓ RoboBrain 原生 chat template / 图像展开
+四张图 → RoboBrain ViT / Merger
 位姿、触觉 → 连续传感器 tokens，替换对应占位符 embedding
-    ↓ 同一序列，保留 MRoPE 和 DeepStack 注入
-Qwen 语言 Transformer → 原生 lm_head → <score>+50.0%</score>
+    ↓ 同一序列，保留 MRoPE
+RoboBrain 语言 Transformer → 原生 lm_head → <score>+50.0%</score>
     ↓ 严格解析 / 100
 hop = 0.5
 ```
 
-参考图每个状态只取 **一张 head_left 图**，故共六张图片。现有数据没有 Robo-Dopamine
-示例里的 robot front/左右腕三视角，不把 head_left 冒称 front。p/q 仍各使用两张图。
+四个视觉状态都只取 **一张 head_left 图**，故共四张图片。现有数据没有 Robo-Dopamine
+示例里的 robot front/左右腕三视角，不把 head_left 冒称 front。
 参考图在 prompt 中明确标注为视觉锚点，未必来自当前查询的同一个 episode。
 参考状态不额外输入位姿、触觉；p/q 的每个传感器占位符仍各出现两次。
 
 | 部分 | 实现 |
 |---|---|
-| 视觉 | Qwen3-VL ViT、Merger、DeepStack，始终冻结 |
-| 位姿 | 138 → LayerNorm → Linear(138,512) → GELU → Linear(512,8192) → 两个 4096 维 token |
-| 触觉 | (7,10) → Conv1d(10,32,3,pad=1) → GELU → Conv1d(32,64,3,pad=1) → GELU → flatten(448) → Linear(448,4096) |
-| 输出 | 预训练 `lm_head`，自回归生成 `<score>±NN.N%</score>` |
+| 基座 | `/data4tb/yuanfang/models/RoboBrain/RoboBrain2.0-3B`（Qwen2.5-VL 架构） |
+| 视觉 | RoboBrain ViT、Merger；Stage 1 冻结，Stage 2 全量训练 |
+| 位姿 | 138 → LayerNorm → Linear(138,512) → GELU → Linear(512,4096) → 两个 2048 维 token |
+| 触觉 | (7,10) → Conv1d(10,32,3,pad=1) → GELU → Conv1d(32,64,3,pad=1) → GELU → flatten(448) → Linear(448,2048) |
+| 文本/输出 | RoboBrain `embed_tokens` 与 tied `lm_head`，自回归生成 `<score>±NN.N%</score>` |
 | 训练目标 | 只对 assistant 回答及结束 token 计算 shifted token cross-entropy |
 
 训练时 user prompt、图像/传感器占位符、padding 的 labels 全为 -100。
-仅在监督位置计算词表 logits，减少训练内存。推理一次编码六张图和传感器，随后用 KV cache
+仅在监督位置计算词表 logits，减少训练内存。推理一次编码四张图和传感器，随后用 KV cache
 逐 token 解码。支持左右 padding、不同长度的 batch。`generate` 不接受训练 labels。
 
 ## 数据约定
@@ -69,14 +70,14 @@ JSONL 每行必须包含 `task`、`s0_image`、`sm_image`、`p`、`q`。
 不会自动把 p/q 当成起止状态。
 
 ```json
-{"task":"Move the object to the tray.","s0_image":"reference/start.png","sm_image":"reference/end.png","p":{"images":["before_left.png","before_right.png"]},"q":{"images":["after_left.png","after_right.png"]},"hop":0.5}
+{"task":"Move the object to the tray.","s0_image":"reference/start_left.png","sm_image":"reference/end_left.png","p":{"image":"before_left.png"},"q":{"image":"after_left.png"},"hop":0.5}
 ```
 
 上例仅展示图片和标签字段；p/q 还必须包含下表中的传感器数据。
 
 | p/q 字段 | 形状/含义 |
 |---|---|
-| images | [head_left, head_right] |
+| image | 单张 head_left 图 |
 | joints_3d | [2,21,3]，米，camera frame，关节 0 为腕 |
 | wrist_rotation_matrix | [2,3,3]，R_camera_from_wrist；或 wrist_rotation_6d [2,6] |
 | detected | [2]，左右手有效性 |
@@ -99,19 +100,52 @@ hop 保持既有定义：正向变化除以 BEFORE 剩余进度，负向变化�
 
 ## 训练、推理与检查点
 
-Stage 1 只训练位姿和触觉编码器；Stage 2 在此基础上训练文本 attention q/k/v/o LoRA
-（r16、alpha32、dropout0.05）。视觉、原始语言权重、词嵌入、原生 lm_head 均冻结。
-冻结 decoder 仍保留计算图，使梯度能传播到传感器。V+P 基线完全省略触觉 token 和计算。
+RoboBrain 中没有独立的 text encoder：tokenizer 只把文本转为 ID，不含可训练参数；文本 token
+首先进入 `embed_tokens`，再进入语言 Transformer。该模型的 `embed_tokens` 和 `lm_head` 权重共享。
+本项目不再使用 q/k/v/o LoRA。前向结构不变，仍把视觉 token、文本 token 和位姿/触觉连续 token
+拼入同一序列。V+P 基线完全省略触觉 token 和计算。
+
+### Stage 1：编码器预训练
+
+目标是让随机初始化的位姿/触觉编码和末端投影快速得到有效表示。冻结 ViT 和语言 Transformer
+blocks；训练位姿编码器、触觉编码器（VPT）、传感器投影，以及共享的文本
+`embed_tokens`/`lm_head`。冻结的 Transformer 仍保留计算图，梯度可以传回输入 embedding 和传感器模块。
+
+- 学习率：`1e-5`
+- 全局 batch size：512（通过梯度累积实现）
+- 前 50 步线性 warmup，此后保持学习率
+- 500 步后允许早停，验证 loss 连续 3 次无改善即停止，最多 1000 步
+- AdamW，weight decay 0.1，梯度裁剪 1.0
+
+### Stage 2：全量微调
+
+从 Stage 1 最优检查点加载位姿/触觉模块和共享文本 embedding；ViT 与语言 Transformer blocks
+仍从 RoboBrain 预训练权重开始，随后全部解冻并协同训练。
+
+- ViT / Merger 学习率：`5e-6`
+- 语言 Transformer、共享文本 embedding/lm_head、位姿/触觉模块学习率：`1e-5`
+- 全局 batch size：512
+- 前 3% 步数线性 warmup，随后 cosine decay 到 0
+- 2000 步后允许早停，验证 loss 连续 3 次无改善即停止，最多 3000 步
+- AdamW，weight decay 0.1，梯度裁剪 1.0
+
+| 阶段 | 步数 | 预计时间 | 说明 |
+|---|---:|---:|---|
+| 数据采样 | - | 2h | 从总数据集筛选约 10 万条 |
+| Stage 1 | 500-1000 | 2-3h | 训练传感器编码/投影和文本 embedding |
+| Stage 2 | 2000-3000 | 15-17h | ViT、完整 LLM 与新模块全量微调 |
+| 推理消融 | - | 1-2h | V/VP/VPT 评估 |
+| 合计 | - | 约 20-24h | 以实际吞吐为准 |
 
 ```bash
 cd /data4tb/yuanfang/reproductions/tactile-grm
 source /data4tb/yuanfang/envs/tactile_grm/bin/activate
 python -m train.train_jsonl --data /path/to/train.jsonl --data-root /path/to/images \
-  --output /data4tb/yuanfang/experiments/tactile-grm/example/stage1 --stage 1 --steps 5000
+  --output /data4tb/yuanfang/experiments/tactile-grm/example/stage1 --stage 1 --steps 1000
 python -m train.train_jsonl --data /path/to/train.jsonl --data-root /path/to/images \
-  --output /data4tb/yuanfang/experiments/tactile-grm/example/stage2 --stage 2 --steps 5000 \
-  --init-checkpoint /data4tb/yuanfang/experiments/tactile-grm/example/stage1/step-5000
-python -m eval.predict_pairs --checkpoint /path/to/stage2/step-5000 \
+  --output /data4tb/yuanfang/experiments/tactile-grm/example/stage2 --stage 2 --steps 3000 \
+  --init-checkpoint /data4tb/yuanfang/experiments/tactile-grm/example/stage1/step-1000
+python -m eval.predict_pairs --checkpoint /path/to/stage2/step-3000 \
   --data /path/to/eval.jsonl --data-root /path/to/images --output predictions.jsonl
 ```
 
@@ -121,10 +155,11 @@ python -m eval.predict_pairs --checkpoint /path/to/stage2/step-5000 \
 `generated_text`、`hop`、`valid_score`、`error`。格式错误/越界输出的 hop 为 null，绝不填 0。
 评估同时报告有效输出率和有效输出上的 MSE/MAE/符号准确率；无有效值时对应指标为 null。
 
-v2 检查点保存 `sensors.pt`、`grm_config.json`（format_version=2）、`processor/`，
-Stage 2 另存 `lora/`。原生 lm_head 从冻结基座恢复，不额外保存回归头。
-旧版 `sensors_head.pt` 检查点与 v2 不兼容，会明确拒绝；需要新训练，不能直接续接旧版训练结果。
-`--init-checkpoint` 仍是权重 warm start，不恢复优化器/步数。
+v4 Stage 1 检查点保存 `sensors.pt`、`text_embedding.pt`、`grm_config.json` 和 `processor/`；
+Stage 2 另存完整分片 `full_model/`，因为 ViT 和 LLM 原始权重都会改变。
+旧的 Qwen3-VL、双目、LoRA 或回归版检查点与 v4 不兼容，会明确拒绝；需要从 RoboBrain 重新训练。
+`--init-checkpoint` 仍是权重 warm start，不恢复优化器/步数；检查点只记录轻量训练元信息，
+不保存体积很大的 AdamW 状态。
 
 `train_origin.py` 保留 DDP 和原有 manifest 协议，但损失改为 token CE、验证改为生成解析。
 `python -m scripts.launch_origin` 将新结果写入配置的 `experiment_root`；历史运行结果也应存放在
@@ -134,20 +169,20 @@ Stage 2 另存 `lora/`。原生 lm_head 从冻结基座恢复，不额外保存�
 
 ```bash
 python -m unittest discover -s tests -v
-python -m scripts.validation.smoke_test --processor-only --report processor_v2_report.json
-python -m scripts.validation.smoke_test --device cuda:0 --fixture-dir /path/to/new_fixture --report smoke_v2_report.json
+python -m scripts.validation.smoke_test --processor-only --report processor_v4_report.json
+python -m scripts.validation.smoke_test --device cuda:0 --fixture-dir /path/to/new_fixture --report smoke_v4_report.json
 ```
 
-测试覆盖真实 Qwen 类的微型配置、原始词表头加载、六图 prompt、assistant-only 标签、
-推理不泄漏答案、传感器与 LoRA 梯度、DeepStack、MRoPE、缓存生成、padding、检查点重载、
-旧检查点拒绝和严格 score 解析。8B smoke 使用合成输入各执行一次 Stage 1/2 优化更新，
+测试覆盖真实 Qwen2.5-VL 类的微型配置、RoboBrain 原始词表头加载、四图单目 prompt、assistant-only 标签、
+推理不泄漏答案、Stage 1 冻结边界、Stage 2 全模型梯度、MRoPE、缓存生成、padding、检查点重载、
+旧检查点拒绝和严格 score 解析。3B smoke 使用合成输入各执行一次 Stage 1/2 优化更新，
 它只验证接线和梯度，不证明预测准确率；未充分训练时可能生成不合格式的文本。
 验证日志与短测产物写入外部实验目录，不提交 Git。
 
 ## 轨迹推理与策略奖励（2026-11-23）
 
 新增 `predict_trajectory.py`，原来的 `predict.py` 仍用于任意单对预测。
-`GRMPairPredictor` 载入同一个 v2 模型，通过现有六图 + 位姿/触觉 prompt 生成并解析 hop；
+`GRMPairPredictor` 载入同一个 v4 模型，通过四图单目 + 位姿/触觉 prompt 生成并解析 hop；
 `GRMReward` 负责 episode 状态、三次配对、进度融合和 potential-based reward shaping。
 推理使用 eval / inference_mode，不训练参数，也不新增回归头。
 
@@ -193,7 +228,7 @@ JSONL 每行一个 episode；states 按时间排序，含起始观测及后续�
 {"episode_id":"rollout-001","task":"Place the object in the tray.","states":["完整起始状态对象","完整当前状态对象"],"goal":"完整成功参考状态对象","task_rewards":[0.0],"terminated":[false],"truncated":[false]}
 ```
 
-上例的三个字符串应替换为前文 p/q 格式的**完整对象**，每个都有两张图、位姿和七帧触觉/有效性。
+上例的三个字符串应替换为前文 p/q 格式的**完整对象**，每个都有一张 head_left 图、位姿和七帧触觉/有效性。
 起点来自 `states[0]`；goal 必须显式提供已知成功参考，不会自动拿待测轨迹末帧作成功状态。
 固定 prompt 锚图默认取 start/goal 的 head_left，可另传 `s0_image`、`sm_image`；
 它们只是 prompt 参考，不能替代 forward/backward 中 BEFORE 所需的完整状态。
@@ -203,7 +238,7 @@ JSONL 每行一个 episode；states 按时间排序，含起始观测及后续�
 
 ```bash
 python -m eval.predict_trajectory \
-  --checkpoint /path/to/v2/checkpoint \
+  --checkpoint /path/to/v4/checkpoint \
   --data /path/to/episodes.jsonl --data-root /path/to/images \
   --output /path/to/rewards.jsonl --device cuda:0 \
   --batch-size 1 --fusion mean --gamma 0.99

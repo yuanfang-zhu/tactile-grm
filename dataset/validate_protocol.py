@@ -62,7 +62,7 @@ def main():
         result['types'][kind]=dict(counts=dict(total),excluded_degenerate_by_split=dict(bad))
         print(json.dumps(dict(kind=kind,passed=True,**result['types'][kind])),flush=True)
     result['manifests']={}
-    for stage,weights in [(1,[120000,60000,20000]),(2,[50000,50000,100000])]:
+    for stage,weights in [(1,[60000,30000,10000]),(2,[25000,25000,50000])]:
         for s in ['train','val']:
             path=OUT/f'stage{stage}_{s}.parquet';table=pq.read_table(path)
             assert set(table['split'].to_pylist())=={s}

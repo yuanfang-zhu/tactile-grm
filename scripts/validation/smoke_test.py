@@ -1,4 +1,4 @@
-"""Integration check with the original tokenizer/processor and optional actual 8B weights.
+"""Integration check with the RoboBrain processor and optional actual 3B weights.
 
 Synthetic inputs test software wiring, NOT tactile usefulness or reward accuracy.
 """
@@ -17,15 +17,14 @@ from tactile_grm.model import SENSOR_TOKENS
 
 def make_fixture(root):
     for state in ("p", "q"):
-        for side in ("left", "right"):
-            image = Image.new("RGB", (96, 64), (120, 130, 140))
-            draw = ImageDraw.Draw(image)
-            offset = 0 if state == "p" else 16
-            draw.rectangle((10 + offset, 15, 30 + offset, 40), fill=(220, 50, 30))
-            image.save(root / f"{state}_{side}.png")
+        image = Image.new("RGB", (96, 64), (120, 130, 140))
+        draw = ImageDraw.Draw(image)
+        offset = 0 if state == "p" else 16
+        draw.rectangle((10 + offset, 15, 30 + offset, 40), fill=(220, 50, 30))
+        image.save(root / f"{state}_left.png")
     joints = torch.randn(2, 21, 3) * 0.04
     def state(key, force):
-        return {"images": [f"{key}_left.png", f"{key}_right.png"],
+        return {"image": f"{key}_left.png",
                 "joints_3d": joints.tolist(), "detected": [True, True],
                 "wrist_rotation_matrix": torch.eye(3).repeat(2, 1, 1).tolist(),
                 "force_values": (torch.ones(7, 2, 5) * force).tolist(),
@@ -61,7 +60,7 @@ def main():
     args = parser.parse_args()
     set_seed(7)
     torch.set_num_threads(4)
-    processor = AutoProcessor.from_pretrained(args.model, local_files_only=True,
+    processor = AutoProcessor.from_pretrained(args.model, local_files_only=True, use_fast=False,
                                              min_pixels=32 * 32, max_pixels=64 * 64)
     processor.tokenizer.add_special_tokens({"additional_special_tokens": SENSOR_TOKENS},
                                            replace_additional_special_tokens=False)
@@ -79,7 +78,7 @@ def main():
         second = dict(records[0], task="Move the block.")
         combined = collator(records + [second])
         assert combined["pose"].shape == (2, 2, 138)
-        assert combined["image_grid_thw"].shape == (12, 3)
+        assert combined["image_grid_thw"].shape == (8, 3)
         inference = GRMCollator(processor,root,mode='inference')(records)
         assert 'labels' not in inference
         assert '<score>+50.0%</score>' not in processor.tokenizer.decode(inference['input_ids'][0])
@@ -92,41 +91,56 @@ def main():
                                              local_files_only=True, attn_implementation="sdpa")
             from safetensors import safe_open
             weight_index = json.loads((Path(args.model) / "model.safetensors.index.json").read_text())["weight_map"]
-            names = ["model.language_model.norm.weight", "model.visual.patch_embed.proj.weight",
-                     "model.language_model.layers.0.self_attn.q_proj.weight"]
-            for name in names:
-                with safe_open(Path(args.model) / weight_index[name], framework="pt", device="cpu") as weights:
-                    saved = weights.get_slice(name)[:16]
-                loaded = model.backbone.get_parameter(name.removeprefix("model."))[:16].detach().cpu()
+            names = [("model.norm.weight", "language_model.norm.weight"),
+                     ("visual.patch_embed.proj.weight", "visual.patch_embed.proj.weight"),
+                     ("model.layers.0.self_attn.q_proj.weight",
+                      "language_model.layers.0.self_attn.q_proj.weight")]
+            for saved_name, loaded_name in names:
+                with safe_open(Path(args.model) / weight_index[saved_name], framework="pt", device="cpu") as weights:
+                    saved = weights.get_slice(saved_name)[:16]
+                loaded = model.backbone.get_parameter(loaded_name)[:16].detach().cpu()
                 torch.testing.assert_close(loaded, saved.to(loaded.dtype), rtol=0, atol=0)
-            report["pretrained_weights_verified"] = names
+            report["pretrained_weights_verified"] = [saved for saved, _ in names]
             model.to(args.device).train()
             model.backbone.language_model.gradient_checkpointing_enable(
                 gradient_checkpointing_kwargs={"use_reentrant": False})
             batch = {key: value.to(args.device) for key, value in batch.items()}
-            optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-4)
+            optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                          lr=1e-5, weight_decay=0.1)
             result = model(**batch)
             result.loss.backward()
-            assert all(p.grad is None for p in model.backbone.parameters())
-            assert all(p.grad is None for p in model.lm_head.parameters())
+            embedding = model.backbone.get_input_embeddings().weight
+            assert embedding.grad is not None and embedding.grad.abs().sum() > 0
+            assert all(p.grad is None for p in model.backbone.visual.parameters())
+            assert all(p.grad is None for p in model.backbone.language_model.parameters()
+                       if p is not embedding)
             report["stage1"] = {"loss": result.loss.item(),
                                 "gradient_norms": grad_summary(model),
+                                "text_embedding_gradient_norm": embedding.grad.float().norm().item(),
                                 "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad)}
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             del optimizer
             model.save_checkpoint(root / "stage1-checkpoint", processor)
-            model.configure_stage(2, lora_rank=16)
+            model.configure_stage(2)
             model.train()
             result = model(**batch)
             result.loss.backward()
-            adapter_grads = [p.grad for n, p in model.backbone.named_parameters() if "lora_" in n]
-            assert any(g is not None and torch.isfinite(g).all() and g.abs().sum() > 0 for g in adapter_grads)
-            assert all(p.grad is None for n, p in model.backbone.named_parameters() if "lora_" not in n)
+            vision_grads = [p.grad for p in model.backbone.visual.parameters()]
+            language_grads = [p.grad for p in model.backbone.language_model.parameters()]
+            assert all(g is not None and torch.isfinite(g).all() for g in vision_grads + language_grads)
+            assert sum(g.abs().sum() for g in vision_grads) > 0
+            assert sum(g.abs().sum() for g in language_grads) > 0
             report["stage2"] = {"loss": result.loss.item(), "gradient_norms": grad_summary(model),
-                                "lora_nonzero_gradient_tensors": sum(g is not None and bool(g.abs().sum() > 0) for g in adapter_grads),
+                                "vision_gradient_norm": sum(g.float().square().sum() for g in vision_grads).sqrt().item(),
+                                "language_gradient_norm": sum(g.float().square().sum() for g in language_grads).sqrt().item(),
                                 "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad)}
-            optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-5)
+            optimizer = torch.optim.AdamW([
+                {"params": model.backbone.visual.parameters(), "lr": 5e-6},
+                {"params": model.backbone.language_model.parameters(), "lr": 1e-5},
+                {"params": list(model.pose_encoder.parameters()) + list(model.tactile_encoder.parameters()),
+                 "lr": 1e-5},
+            ], weight_decay=0.1)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             model.eval()

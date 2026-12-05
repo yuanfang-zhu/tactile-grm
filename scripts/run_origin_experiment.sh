@@ -17,7 +17,7 @@ mkdir -p "$run_root"
 for phase in 1 2; do
   extra=()
   if [[ "$phase" == 2 ]]; then
-    extra=(--init-checkpoint "$(cat "$run_root/stage1/latest_checkpoint.txt")")
+    extra=(--init-checkpoint "$(cat "$run_root/stage1/best_checkpoint.txt")")
   fi
   "$python_bin" -m torch.distributed.run --nnodes=1 --nproc_per_node=4 \
     --master_addr=127.0.0.1 --master_port="$port" --module train.train_origin \

@@ -1,4 +1,5 @@
-"""Anchored Qwen3-VL reward model with the pretrained vocabulary output head."""
+"""Anchored RoboBrain 2.0 reward model with staged full fine-tuning."""
+import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 import json
@@ -6,7 +7,7 @@ import json
 import torch
 from torch import nn
 from torch.nn import functional as F
-from transformers import Qwen3VLForConditionalGeneration
+from transformers import Qwen2_5_VLForConditionalGeneration
 from transformers.utils import ModelOutput
 
 SENSOR_TOKENS = ["<|pose_0|>", "<|pose_1|>", "<|tactile|>"]
@@ -49,29 +50,35 @@ class TactileGRM(nn.Module):
             raise ValueError("Three distinct sensor token IDs are required")
         self.backbone = full_model.model
         self.lm_head = full_model.lm_head
+        # Keep the native wrapper for sharded save_pretrained without registering
+        # the same modules a second time under this nn.Module.
+        object.__setattr__(self, "_full_model_ref", full_model)
         self.eos_token_id = full_model.generation_config.eos_token_id
         self.use_tactile = use_tactile
         self.sensor_token_ids = list(sensor_token_ids)
         self.base_model_path = str(base_model_path) if base_model_path else None
         self.preprocessing_config = {"pose_scale_m": 0.5, "force_scale_mn": 1000.0}
-        hidden = self.backbone.config.text_config.hidden_size
+        hidden = self.backbone.config.hidden_size
         self.pose_encoder = PoseEncoder(hidden)
         self.tactile_encoder = TactileEncoder(hidden)
         self.stage = 1
-        self.lora_rank = None
         self.configure_stage(1)
 
     @classmethod
     def from_pretrained(cls, model_path, processor, use_tactile=True, **kwargs):
         processor.tokenizer.add_special_tokens({"additional_special_tokens": SENSOR_TOKENS},
                                                replace_additional_special_tokens=False)
-        # The published checkpoint has `model.*` keys. In Transformers 4.57,
-        # Qwen3VLModel has an empty base_model_prefix and cannot strip these.
-        # Keep the original pretrained vocabulary head for score-text generation.
-        full_model, info = Qwen3VLForConditionalGeneration.from_pretrained(
+        # RoboBrain 2.0-3B uses the standard Qwen2.5-VL architecture. Keep its
+        # pretrained vocabulary head for score-text generation.
+        full_model, info = Qwen2_5_VLForConditionalGeneration.from_pretrained(
             model_path, output_loading_info=True, **kwargs)
         if any(info.get(key) for key in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
             raise RuntimeError(f"Pretrained checkpoint did not load exactly: {info}")
+        # Some compact locally-saved fixtures are reported as the internal
+        # qwen2_5_vl_text subtype by Transformers 4.57 after reload.
+        if (full_model.config.model_type not in {"qwen2_5_vl", "qwen2_5_vl_text"}
+                or not hasattr(full_model.model, "visual")):
+            raise ValueError("RoboBrain 2.0 requires a qwen2_5_vl checkpoint")
         if len(processor.tokenizer) > full_model.get_input_embeddings().num_embeddings:
             # Reproducible frozen extra rows across compact checkpoint reloads.
             with torch.random.fork_rng(devices=[]):
@@ -80,28 +87,18 @@ class TactileGRM(nn.Module):
         ids = processor.tokenizer.convert_tokens_to_ids(SENSOR_TOKENS)
         return cls(full_model, ids, model_path, use_tactile=use_tactile)
 
-    def configure_stage(self, stage, lora_rank=16):
+    def configure_stage(self, stage):
         if stage not in (1, 2):
             raise ValueError("stage must be 1 or 2")
-        if stage == 1 and self.lora_rank is not None:
-            raise ValueError("Create a fresh model to return to stage 1 after adding LoRA")
         self.backbone.requires_grad_(False)
         self.lm_head.requires_grad_(False)
-        if stage == 2:
-            from peft import LoraConfig, get_peft_model
-            if self.lora_rank is None:
-                # Only the text decoder gets adapters; vision and embeddings stay frozen.
-                self.backbone.language_model = get_peft_model(
-                    self.backbone.language_model,
-                    LoraConfig(r=lora_rank, lora_alpha=2 * lora_rank,
-                               lora_dropout=0.05, bias="none",
-                               target_modules=["q_proj", "k_proj", "v_proj", "o_proj"]),
-                )
-                self.lora_rank = lora_rank
-            elif self.lora_rank != lora_rank:
-                raise ValueError("Cannot change rank of an existing adapter")
-            for name, param in self.backbone.language_model.named_parameters():
-                param.requires_grad_("lora_" in name)
+        if stage == 1:
+            # RoboBrain ties embed_tokens and lm_head. Training this shared matrix
+            # adapts text token encoding/output while transformer blocks stay frozen.
+            self.backbone.get_input_embeddings().weight.requires_grad_(True)
+        else:
+            self.backbone.requires_grad_(True)
+            self.lm_head.requires_grad_(True)
         for module in (self.pose_encoder, self.tactile_encoder):
             module.requires_grad_(True)
         self.tactile_encoder.requires_grad_(self.use_tactile)
@@ -110,12 +107,8 @@ class TactileGRM(nn.Module):
 
     def train(self, mode=True):
         super().train(mode)
-        self.backbone.visual.eval()
         if self.stage == 1:
             self.backbone.eval()
-            # Frozen parameters still permit training mode for checkpointed autograd.
-            # Qwen3-VL's pretrained text attention dropout is zero.
-            self.backbone.language_model.train(mode)
         return self
 
     def _encode(self, input_ids, attention_mask, pose, tactile,
@@ -150,36 +143,32 @@ class TactileGRM(nn.Module):
                 values.to(device=embeddings.device, dtype=embeddings.dtype).reshape(-1),
             )
 
-        visual_mask, deepstack = None, None
         if pixel_values is not None:
             if image_grid_thw is None:
                 raise ValueError("Images require image_grid_thw")
-            # Visual encoder is frozen in BOTH stages; no gradient into pixels needed.
-            with torch.no_grad():
-                features, deepstack = self.backbone.get_image_features(pixel_values, image_grid_thw)
+            visual_context = torch.no_grad() if self.stage == 1 else contextlib.nullcontext()
+            with visual_context:
+                features = self.backbone.get_image_features(pixel_values, image_grid_thw)
             features = torch.cat(features, dim=0).to(embeddings.device, embeddings.dtype)
             image_mask, _ = self.backbone.get_placeholder_mask(
                 input_ids, inputs_embeds=embeddings, image_features=features)
             embeddings = embeddings.masked_scatter(image_mask, features)
-            visual_mask = image_mask[..., 0]
-            deepstack = [x.to(embeddings.device, embeddings.dtype) for x in deepstack]
         elif input_ids.eq(self.backbone.config.image_token_id).any():
             raise ValueError("Image placeholders supplied without pixel_values")
 
         # Compute MRoPE from ORIGINAL IDs, including inserted sensor placeholders.
         positions, rope_deltas = self.backbone.get_rope_index(
             input_ids, image_grid_thw=image_grid_thw, attention_mask=attention_mask)
-        return embeddings, positions, rope_deltas, visual_mask, deepstack
+        return embeddings, positions, rope_deltas
 
     def forward(self, input_ids, attention_mask, pose, tactile,
                 pixel_values=None, image_grid_thw=None, labels=None, return_logits=False):
-        embeddings, positions, _, visual_mask, deepstack = self._encode(
+        embeddings, positions, _ = self._encode(
             input_ids, attention_mask, pose, tactile, pixel_values, image_grid_thw)
         # Do NOT put the frozen decoder in no_grad: gradients must reach sensor encoders.
         output = self.backbone.language_model(
             inputs_embeds=embeddings, attention_mask=attention_mask,
-            position_ids=positions, visual_pos_masks=visual_mask,
-            deepstack_visual_embeds=deepstack, use_cache=False, return_dict=True,
+            position_ids=positions, use_cache=False, return_dict=True,
         )
         loss = None
         if labels is not None:
@@ -198,7 +187,7 @@ class TactileGRM(nn.Module):
     @torch.no_grad()
     def generate(self, input_ids, attention_mask, pose, tactile, pixel_values=None,
                  image_grid_thw=None, max_new_tokens=32, eos_token_id=None):
-        """Greedy continuation IDs only; prefill sensors/DeepStack once, then use KV cache.
+        """Greedy continuation IDs only; prefill sensors and vision once, then use KV cache.
 
         Accepts either padding side. Targets are deliberately not accepted here.
         """
@@ -216,11 +205,10 @@ class TactileGRM(nn.Module):
             packed_ids[row, -visible.numel():] = visible
             packed_mask[row, -visible.numel():] = 1
         input_ids, attention_mask = packed_ids, packed_mask
-        embeddings, positions, deltas, visual_mask, deepstack = self._encode(
+        embeddings, positions, deltas = self._encode(
             input_ids, attention_mask, pose, tactile, pixel_values, image_grid_thw)
         output = self.backbone.language_model(
             inputs_embeds=embeddings, attention_mask=attention_mask, position_ids=positions,
-            visual_pos_masks=visual_mask, deepstack_visual_embeds=deepstack,
             use_cache=True, return_dict=True)
         eos = self.eos_token_id if eos_token_id is None else eos_token_id
         eos = [] if eos is None else ([eos] if isinstance(eos, int) else list(eos))
@@ -244,27 +232,36 @@ class TactileGRM(nn.Module):
         return torch.stack(generated, dim=1)
 
     def save_checkpoint(self, directory, processor=None):
-        """Small checkpoint: sensors + optional LoRA; pretrained LM head stays in base."""
+        """Save stage-specific trainable state and enough metadata for exact reload."""
         path = Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         state = {name: module.state_dict() for name, module in (
             ("pose_encoder", self.pose_encoder), ("tactile_encoder", self.tactile_encoder))}
         torch.save(state, path / "sensors.pt")
         meta = {"base_model_path": self.base_model_path, "sensor_token_ids": self.sensor_token_ids,
-                "stage": self.stage, "lora_rank": self.lora_rank, "format_version": 2,
-                "output_mode": "score_text", "prompt_version": "anchored_head_left_v1",
+                "stage": self.stage, "format_version": 4,
+                "backbone_model_type": "qwen2_5_vl", "backbone_family": "RoboBrain2.0",
+                "output_mode": "score_text", "prompt_version": "robobrain_monocular_head_left_v1",
+                "camera_view": "head_left",
+                "fine_tuning": ("text_embedding_and_sensors" if self.stage == 1
+                                else "full_model_and_sensors"),
                 "preprocessing": self.preprocessing_config, "use_tactile": self.use_tactile}
         (path / "grm_config.json").write_text(json.dumps(meta, indent=2) + "\n")
-        if self.lora_rank is not None:
-            self.backbone.language_model.save_pretrained(path / "lora")
+        if self.stage == 1:
+            torch.save(self.backbone.get_input_embeddings().state_dict(), path / "text_embedding.pt")
+        else:
+            self._full_model_ref.save_pretrained(
+                path / "full_model", safe_serialization=True, max_shard_size="5GB")
         if processor is not None:
             processor.save_pretrained(path / "processor")
 
     def load_checkpoint(self, directory):
         path = Path(directory)
         meta = json.loads((path / "grm_config.json").read_text())
-        if meta.get("format_version") != 2 or meta.get("output_mode") != "score_text":
-            raise ValueError("Legacy regression checkpoint is incompatible; train a new anchored score-text model")
+        if (meta.get("format_version") != 4 or meta.get("output_mode") != "score_text"
+                or meta.get("backbone_model_type") != "qwen2_5_vl"
+                or meta.get("camera_view") != "head_left"):
+            raise ValueError("Legacy or non-RoboBrain checkpoint is incompatible; train a new v4 model")
         if meta.get("use_tactile", True) != self.use_tactile:
             raise ValueError("Checkpoint modality differs from model")
         if meta["sensor_token_ids"] != self.sensor_token_ids:
@@ -273,12 +270,25 @@ class TactileGRM(nn.Module):
         state = torch.load(path / "sensors.pt", map_location="cpu", weights_only=True)
         for name, values in state.items():
             getattr(self, name).load_state_dict(values)
-        if meta["lora_rank"] is not None:
-            from peft import PeftModel
-            if self.lora_rank is not None:
-                raise ValueError("Load LoRA checkpoint into a fresh stage-1 model")
-            self.backbone.language_model = PeftModel.from_pretrained(
-                self.backbone.language_model, path / "lora", is_trainable=True)
-            self.lora_rank = meta["lora_rank"]
-            self.configure_stage(2, self.lora_rank)
+        if meta["stage"] == 1:
+            embedding = torch.load(path / "text_embedding.pt", map_location="cpu", weights_only=True)
+            self.backbone.get_input_embeddings().load_state_dict(embedding)
+        elif meta["stage"] == 2:
+            dtype = next(self.backbone.parameters()).dtype
+            implementation = getattr(self.backbone.config, "_attn_implementation", None)
+            kwargs = {"local_files_only": True, "dtype": dtype, "output_loading_info": True}
+            if implementation:
+                kwargs["attn_implementation"] = implementation
+            full_model, info = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                path / "full_model", **kwargs)
+            if any(info.get(key) for key in
+                   ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs")):
+                raise RuntimeError(f"Full fine-tuned checkpoint did not load exactly: {info}")
+            self.backbone = full_model.model
+            self.lm_head = full_model.lm_head
+            self.eos_token_id = full_model.generation_config.eos_token_id
+            object.__setattr__(self, "_full_model_ref", full_model)
+        else:
+            raise ValueError("Checkpoint stage must be 1 or 2")
+        self.configure_stage(meta["stage"])
         return meta

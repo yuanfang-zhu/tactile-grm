@@ -76,7 +76,10 @@ class OriginPairs(Dataset):
         mask=state['T_mask'].reshape(7,2,5)
         # Pre-mask individual channels before per-hand validity conversion.
         forces=np.where(mask,state['T_t'].reshape(7,2,5),0).astype(np.float32)
-        return dict(images=[self._image(v) for v in state['V_t']],
+        left = [view for view in state['V_t'] if view['view'].split('.')[-1] == 'head_left']
+        if len(left) != 1:
+            raise ValueError('State requires exactly one head_left view')
+        return dict(image=self._image(left[0]),
                     joints_3d=pose['hand_joints_camera_m'],
                     wrist_rotation_matrix=pose['hand_wrist_rotation_camera'],
                     detected=pose['hand_mask'],force_values=forces,force_valid=mask.any(-1))
