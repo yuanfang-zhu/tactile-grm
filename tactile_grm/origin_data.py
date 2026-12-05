@@ -46,7 +46,17 @@ class OriginPairs(Dataset):
         sys.path.insert(0,str(self.base/'scripts'))
         from reader import PairDataset
         # Existing NPZ masks are authoritative, including boundary padding.
-        self.reader=PairDataset(self.base,decode_images=False)
+        extended = {"mismatch_replace", "mismatch_zero", "hard_visual"}
+        if extended.intersection(self.table["pair_type"].unique().to_pylist()):
+            root = load_project_paths().tactile_dataset
+            if (root / "base").resolve() != self.base.resolve():
+                raise ValueError("Extended pairs and episode states use different base datasets")
+            sys.path.insert(0, str(root / "scripts"))
+            from extended_reader import ExtendedPairDataset
+            self.reader = ExtendedPairDataset(root, kind="hard_visual", decode_images=False,
+                                              exclude_degenerate=False)
+        else:
+            self.reader=PairDataset(self.base,decode_images=False)
         # Decode a maximum of 128 episode arrays per worker in memory.
         from functools import lru_cache
         original=self.reader._states.__wrapped__
@@ -71,7 +81,9 @@ class OriginPairs(Dataset):
         return Image.fromarray(cv2.cvtColor(image,cv2.COLOR_BGR2RGB))
 
     def _state(self,eid,frame):
-        state=self.reader.state(eid,frame)
+        return self._format_state(self.reader.state(eid,frame))
+
+    def _format_state(self,state):
         pose=state['P_t']
         mask=state['T_mask'].reshape(7,2,5)
         # Pre-mask individual channels before per-hand validity conversion.
@@ -87,8 +99,9 @@ class OriginPairs(Dataset):
     def __getitem__(self,index):
         if self.reader is None:self._initialize_reader()
         row=self.table.slice(int(index),1).to_pylist()[0]
-        if row['pair_type'] not in ['standard','cross_easy','cross_hard']:
-            raise ValueError('This trainer supports experiments 1 and 2 only')
+        if row['pair_type'] not in ('standard','cross_easy','cross_hard','hard_visual',
+                                    'mismatch_replace','mismatch_zero'):
+            raise ValueError(f"Unsupported pair type: {row['pair_type']}")
         reference = self.reader.episodes[row['reference_episode_id']]
         if str(reference['task_index']) != str(row['task_index']):
             raise ValueError('Reference task differs from query task')
@@ -98,8 +111,14 @@ class OriginPairs(Dataset):
             if len(left) != 1:
                 raise ValueError('Reference requires exactly one head_left view')
             return self._image(left[0])
+        if row['pair_type'] in ('mismatch_replace','mismatch_zero'):
+            query = self.reader.materialize(row)
+            p = self._format_state(query['s_before'])
+            q = self._format_state(query['s_after'])
+        else:
+            p = self._state(row['before_episode_id'],row['before_frame'])
+            q = self._state(row['after_episode_id'],row['after_frame'])
         return dict(task=self.reader.tasks[str(row['task_index'])],
                     s0_image=anchor(reference.get('s0_frame',0)),
                     sm_image=anchor(reference.get('sM_frame',reference['n_frames']-1)),
-                    p=self._state(row['before_episode_id'],row['before_frame']),
-                    q=self._state(row['after_episode_id'],row['after_frame']),hop=row['hop'])
+                    p=p,q=q,hop=row['hop'])

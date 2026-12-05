@@ -88,12 +88,13 @@ def parse_score(text):
 class GRMCollator:
     """Pair format documented in README. No episode/frame index reaches the VLM."""
     def __init__(self, processor, data_root=".", pose_scale_m=0.5, force_scale_mn=1000.0,
-                 use_tactile=True, mode="train"):
+                 use_tactile=True, mode="train", use_pose=True):
         self.processor = processor
         self.root = Path(data_root)
         self.pose_scale_m = pose_scale_m
         self.force_scale_mn = force_scale_mn
         self.use_tactile = use_tactile
+        self.use_pose = use_pose
         if mode not in ("train", "inference", "evaluation"):
             raise ValueError("mode must be train, inference, or evaluation")
         self.mode = mode
@@ -138,8 +139,9 @@ class GRMCollator:
                 content.append({"type": "text", "text": title + " (head_left view):"})
                 content.append({"type": "image", "image": state_image})
                 images.append(state_image)
-                tokens = SENSOR_TOKENS if self.use_tactile else SENSOR_TOKENS[:2]
-                content.append({"type": "text", "text": "".join(tokens)})
+                tokens = (SENSOR_TOKENS[:2] if self.use_pose else []) + (SENSOR_TOKENS[2:] if self.use_tactile else [])
+                if tokens:
+                    content.append({"type": "text", "text": "".join(tokens)})
             content.append({"type": "text", "text":
                 "Compare AFTER with BEFORE using the reference start/end images, pose and available tactile signals. "
                 "Estimate the normalized task progress change (hop). For positive change, divide by progress "

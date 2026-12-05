@@ -42,6 +42,7 @@ def main():
     parser.add_argument('--workers',type=int,default=2)
     parser.add_argument('--seed',type=int,default=20261115)
     parser.add_argument('--max-steps',type=int)
+    parser.add_argument('--max-hours', type=float, help="Stage wall-time budget, checked after each update")
     parser.add_argument('--min-steps',type=int)
     parser.add_argument('--warmup-steps',type=int)
     parser.add_argument('--warmup-ratio',type=float,default=0.03)
@@ -54,6 +55,8 @@ def main():
     parser.add_argument('--limit',type=int)
     parser.add_argument('--smoke',action='store_true')
     args=parser.parse_args()
+    if args.max_hours is not None and args.max_hours <= 0:
+        parser.error('--max-hours must be positive')
     rank=int(os.environ.get('RANK',0));world=int(os.environ.get('WORLD_SIZE',1))
     local=int(os.environ.get('LOCAL_RANK',0));device=torch.device('cuda',local)
     torch.cuda.set_device(device)
@@ -89,7 +92,7 @@ def main():
     model=TactileGRM.from_pretrained(args.model,processor,use_tactile=args.modality=='vpt',
                     dtype=torch.bfloat16,attn_implementation='sdpa',local_files_only=True)
     if args.init_checkpoint:
-        metadata=model.load_checkpoint(args.init_checkpoint)
+        metadata=model.load_checkpoint(args.init_checkpoint, sensors_only=args.stage == 2)
         if args.stage==2 and metadata['stage'] != 1:
             raise ValueError('Stage 2 must initialize from a Stage 1 checkpoint')
     elif args.stage==2:raise ValueError('Stage 2 needs Stage 1 checkpoint')
@@ -273,7 +276,12 @@ def main():
                      step_seconds=elapsed,elapsed_seconds=time.monotonic()-started,
                      peak_gpu_gib=torch.cuda.max_memory_allocated()/1024**3))
         if args.save_every and step%args.save_every==0:save(step,out/f'step-{step}')
-        if step%args.eval_every==0 or step==steps:
+        time_limit = False
+        if args.max_hours is not None:
+            expired = torch.tensor(time.monotonic()-started >= args.max_hours*3600, device=device)
+            if world>1:dist.broadcast(expired,src=0)
+            time_limit = bool(expired.item())
+        if step%args.eval_every==0 or step==steps or time_limit:
             metrics=evaluate(loss_loader,generation_loader)
             log(dict(event='validation',step=step,**metrics))
             if metrics['loss'] < best_loss-args.early_stop_min_delta:
@@ -282,6 +290,9 @@ def main():
                 log(dict(event='best_checkpoint',step=step,validation_loss=best_loss))
             else:
                 stale_evaluations+=1
+            if time_limit:
+                log(dict(event='time_limit',step=step,max_hours=args.max_hours))
+                break
             if step>=args.min_steps and stale_evaluations>=args.early_stop_patience:
                 stopped_early=True
                 log(dict(event='early_stop',step=step,best_validation_loss=best_loss,

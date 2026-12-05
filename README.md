@@ -119,8 +119,8 @@ blocks；训练位姿编码器、触觉编码器（VPT）、传感器投影，�
 
 ### Stage 2：全量微调
 
-从 Stage 1 最优检查点加载位姿/触觉模块和共享文本 embedding；ViT 与语言 Transformer blocks
-仍从 RoboBrain 预训练权重开始，随后全部解冻并协同训练。
+从 Stage 1 最优检查点加载位姿/触觉编码器及其末端投影。ViT、语言 Transformer 和共享文本
+embedding/lm_head 从原始 RoboBrain 权重初始化，随后全部解冻并协同训练。
 
 - ViT / Merger 学习率：`5e-6`
 - 语言 Transformer、共享文本 embedding/lm_head、位姿/触觉模块学习率：`1e-5`
@@ -137,9 +137,19 @@ blocks；训练位姿编码器、触觉编码器（VPT）、传感器投影，�
 | 推理消融 | - | 1-2h | V/VP/VPT 评估 |
 | 合计 | - | 约 20-24h | 以实际吞吐为准 |
 
-服务器当前若仍保留旧的 20 万条/Qwen3 `protocol.json`，正式 `train` 启动会主动拒绝。
-先重新运行 `python -m dataset.prepare_origin` 生成每阶段 10 万条 manifest，再运行
-`python -m dataset.validate_protocol`；验证文件必须与当前 protocol 完全一致。
+八卡实验使用 `python -m dataset.prepare_mixed` 生成的 `mixed_monocular_100k_v1`。
+两个阶段共用 train 100,000 条，val/test 各 20,000 条。沿用 recording group 划分，六类
+Standard/Easy/Hard/Replace/Zero/Hard Visual 配比分别为 20/25/10/15/15/15%，Noise 为 0。
+Easy 的现有训练样本覆盖 85 个任务，全训练集覆盖 86 个。Hard 要求前后阶段相同，Hard Visual
+从已有 DINO 高相似候选中均匀抽样。合成触觉与标签按原始数据集的规则读取。
+
+`python -m scripts.launch_origin train` 使用一组 8 张 GPU 依次完成两个阶段并执行
+同一 Stage 2 最优模型的 V/VP/VPT 测试集消融。Stage 1 每卡 4 条、累积 16 次；
+Stage 2 每卡 2 条、累积 32 次，训练循环设 18 小时时限。每 100 步在固定的
+256 条验证样本上计算早停 loss，另生成 32 条用于分数诊断。输出根目录为
+`<experiment_root>/mixed_monocular_100k_8gpu`，两阶段最优权重分别位于
+`stage1/best-checkpoint/` 和 `stage2/best-checkpoint/`，测试指标在
+`test_ablation/summary.json`。
 
 ```bash
 cd /data4tb/yuanfang/reproductions/tactile-grm
@@ -165,9 +175,7 @@ Stage 2 另存完整分片 `full_model/`，因为 ViT 和 LLM 原始权重都会
 `--init-checkpoint` 仍是权重 warm start，不恢复优化器/步数；检查点只记录轻量训练元信息，
 不保存体积很大的 AdamW 状态。
 
-`train_origin.py` 保留 DDP 和原有 manifest 协议，但损失改为 token CE、验证改为生成解析。
-`python -m scripts.launch_origin` 将新结果写入配置的 `experiment_root`；历史运行结果也应存放在
-该外部实验目录。Stage 1/2 的采样协议和数据隔离未改变。
+`train_origin.py` 使用 DDP 和 assistant token 交叉熵，按验证 loss 选出最佳权重。
 
 ## 验证
 

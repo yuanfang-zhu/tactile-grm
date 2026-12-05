@@ -59,7 +59,7 @@ def main():
     model = TactileGRM.from_pretrained(args.model, processor, dtype=dtype,
                                      attn_implementation="sdpa", local_files_only=True)
     if args.init_checkpoint:
-        metadata = model.load_checkpoint(args.init_checkpoint)
+        metadata = model.load_checkpoint(args.init_checkpoint, sensors_only=args.stage == 2)
         if args.stage == 2 and metadata["stage"] != 1:
             raise ValueError("Stage 2 must initialize from a Stage 1 checkpoint")
         requested = {"pose_scale_m": args.pose_scale_m, "force_scale_mn": args.force_scale_mn}

@@ -170,6 +170,29 @@ class ArchitectureTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             model(**batch)
 
+    def test_stage2_sensor_warm_start_keeps_original_word_weights(self):
+        model = tiny_model()
+        with tempfile.TemporaryDirectory() as directory:
+            model.save_checkpoint(directory)
+            fresh = tiny_model()
+            initial = fresh.backbone.get_input_embeddings().weight.detach().clone()
+            fresh.load_checkpoint(directory, sensors_only=True)
+            torch.testing.assert_close(initial, fresh.backbone.get_input_embeddings().weight)
+            for old, new in zip(model.tactile_encoder.parameters(), fresh.tactile_encoder.parameters()):
+                torch.testing.assert_close(old, new)
+
+    def test_visual_only_generation_ignores_both_sensor_streams(self):
+        model, batch = tiny_model().eval(), fixture()
+        model.use_pose = model.use_tactile = False
+        keep = ~torch.isin(batch['input_ids'][0], torch.tensor(model.sensor_token_ids))
+        batch.pop('labels')
+        for key in ('input_ids', 'attention_mask'):
+            batch[key] = batch[key][:, keep]
+        expected = model.generate(**batch, max_new_tokens=2)
+        batch['pose'] += 100
+        batch['tactile'] -= 100
+        torch.testing.assert_close(expected, model.generate(**batch, max_new_tokens=2))
+
     def test_baseline_has_no_tactile_token_or_gradient_or_output_effect(self):
         model,batch=tiny_model(),fixture()
         model.use_tactile=False

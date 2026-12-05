@@ -55,6 +55,7 @@ class TactileGRM(nn.Module):
         object.__setattr__(self, "_full_model_ref", full_model)
         self.eos_token_id = full_model.generation_config.eos_token_id
         self.use_tactile = use_tactile
+        self.use_pose = True
         self.sensor_token_ids = list(sensor_token_ids)
         self.base_model_path = str(base_model_path) if base_model_path else None
         self.preprocessing_config = {"pose_scale_m": 0.5, "force_scale_mn": 1000.0}
@@ -125,15 +126,16 @@ class TactileGRM(nn.Module):
         embeddings = self.backbone.get_input_embeddings()(input_ids)
         sensor_dtype = next(self.pose_encoder.parameters()).dtype
         sensor_device = next(self.pose_encoder.parameters()).device
-        poses = self.pose_encoder(pose.to(device=sensor_device, dtype=sensor_dtype))
+        poses = (self.pose_encoder(pose.to(device=sensor_device, dtype=sensor_dtype))
+                 if self.use_pose else None)
         touches = (self.tactile_encoder(tactile.to(device=sensor_device, dtype=sensor_dtype))
                    if self.use_tactile else None)
         # Each placeholder occurs once per state, in p then q order.
         for index, token_id in enumerate(self.sensor_token_ids):
             mask = input_ids.eq(token_id) & attention_mask.bool()
-            if index == 2 and not self.use_tactile:
+            if (index < 2 and not self.use_pose) or (index == 2 and not self.use_tactile):
                 if mask.any():
-                    raise ValueError("Baseline input must not contain tactile placeholders")
+                    raise ValueError("Found a placeholder for a disabled sensor")
                 continue
             if not mask.sum(1).eq(2).all():
                 raise ValueError(f"Sensor token {token_id} must appear exactly twice per sample")
@@ -255,7 +257,7 @@ class TactileGRM(nn.Module):
         if processor is not None:
             processor.save_pretrained(path / "processor")
 
-    def load_checkpoint(self, directory):
+    def load_checkpoint(self, directory, *, sensors_only=False):
         path = Path(directory)
         meta = json.loads((path / "grm_config.json").read_text())
         if (meta.get("format_version") != 4 or meta.get("output_mode") != "score_text"
@@ -266,10 +268,14 @@ class TactileGRM(nn.Module):
             raise ValueError("Checkpoint modality differs from model")
         if meta["sensor_token_ids"] != self.sensor_token_ids:
             raise ValueError("Checkpoint tokenizer sensor IDs differ")
+        if sensors_only and meta["stage"] != 1:
+            raise ValueError("Sensor warm start requires a Stage 1 checkpoint")
         self.preprocessing_config = meta.get("preprocessing", self.preprocessing_config)
         state = torch.load(path / "sensors.pt", map_location="cpu", weights_only=True)
         for name, values in state.items():
             getattr(self, name).load_state_dict(values)
+        if sensors_only:
+            return meta
         if meta["stage"] == 1:
             embedding = torch.load(path / "text_embedding.pt", map_location="cpu", weights_only=True)
             self.backbone.get_input_embeddings().load_state_dict(embedding)

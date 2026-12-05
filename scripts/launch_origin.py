@@ -1,64 +1,59 @@
-"""Launch detached experiment controllers with explicit GPU ownership."""
+"""Launch one eight-GPU VPT run on the shared mixed-pair manifests."""
 import argparse
-import datetime
+from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
-from tactile_grm.config import PROJECT_ROOT, load_project_paths
 
-PATHS=load_project_paths()
-ROOT=PROJECT_ROOT
-RUNS=PATHS.experiment_root/'origin_robobrain_monocular_full_v4'
-PY=str(PATHS.python)
-PROTOCOL=PATHS.protocol
+from dataset.prepare_mixed import PERCENT, PROTOCOL_NAME, SIZES
+from tactile_grm.config import PROJECT_ROOT, load_project_paths
 
 
 def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument('mode',choices=['smoke1','smoke2','train'])
-    args=parser.parse_args()
-    RUNS.mkdir(parents=True,exist_ok=True)
-    if args.mode=='train':
-        protocol=json.loads((PROTOCOL/'protocol.json').read_text())
-        validation=json.loads((PROTOCOL/'validation.json').read_text())
-        if protocol.get('samples_per_stage') != 100000 or protocol.get('model') != str(PATHS.model):
-            raise RuntimeError('Regenerate the 100k RoboBrain manifests before training')
-        if not validation.get('passed') or validation.get('protocol') != protocol:
-            raise RuntimeError('Re-run dataset.validate_protocol for the current manifests')
-        for mod in ['vp','vpt']:
-            assert (RUNS/f'smoke_{mod}/stage2/TRAINING_COMPLETE').exists()
-    records=[]
-    for mod,gpus,port in [('vp','0,1,2,3',29616),('vpt','4,5,6,7',29617)]:
-        env=dict(os.environ,CUDA_VISIBLE_DEVICES=gpus,OMP_NUM_THREADS='4',TOKENIZERS_PARALLELISM='false',
-                 HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',PYTHONUNBUFFERED='1')
-        if args.mode=='train':
-            output=RUNS/mod
-            command=['bash',str(ROOT/'scripts/run_origin_experiment.sh'),mod,str(port),str(output),
-                     str(PROTOCOL),PY]
-        else:
-            stage=1 if args.mode=='smoke1' else 2
-            output=RUNS/f'smoke_{mod}'/f'stage{stage}'
-            command=[PY,'-m','torch.distributed.run','--nnodes=1','--nproc_per_node=4',
-                '--master_addr=127.0.0.1',f'--master_port={port}','--module','train.train_origin',
-                '--modality',mod,'--stage',str(stage),'--manifest',str(PROTOCOL/f'stage{stage}_train.parquet'),
-                '--val-manifest',str(PROTOCOL/f'stage{stage}_val.parquet'),'--output',str(output),
-                '--limit','16','--smoke','--global-batch-size','8',
-                '--max-steps','1','--min-steps','1','--eval-every','1',
-                '--val-loss-samples','8']
-            if stage==2:
-                checkpoint=(RUNS/f'smoke_{mod}/stage1/best_checkpoint.txt').read_text().strip()
-                command+=['--init-checkpoint',checkpoint]
-        output.mkdir(parents=True,exist_ok=True)
-        if (output/'launch.json').exists():raise RuntimeError(f'Already launched {output}')
-        with (output/'console.log').open('a') as stream:
-            proc=subprocess.Popen(command,cwd=ROOT,env=env,stdin=subprocess.DEVNULL,
-                                  stdout=stream,stderr=subprocess.STDOUT,start_new_session=True)
-        record=dict(pid=proc.pid,command=command,gpus=gpus,
-                    launched_utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
-        (output/'launch.json').write_text(json.dumps(record,indent=2)+'\n')
-        records.append(record)
-    print(json.dumps(records),flush=True)
+    paths = load_project_paths()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("train", "smoke1", "smoke2"))
+    parser.add_argument("--output", type=Path,
+                        default=paths.experiment_root / "mixed_monocular_100k_8gpu")
+    args = parser.parse_args()
+    protocol = paths.origin_dataset / PROTOCOL_NAME
+    report = json.loads((protocol / "protocol.json").read_text())
+    for split, size in SIZES.items():
+        info = report["splits"][split]
+        digest = hashlib.sha256((protocol / f"{split}.parquet").read_bytes()).hexdigest()
+        expected = {k: p*size//100 for k, p in PERCENT.items() if p}
+        if info["counts"] != expected or info["sha256"] != digest:
+            raise ValueError(f"Manifest failed verification: {split}")
+    if args.mode == "train":
+        output = args.output
+        command = ["bash", str(PROJECT_ROOT / "scripts/run_origin_experiment.sh"),
+                   str(output), str(protocol), str(paths.python)]
+    else:
+        stage = int(args.mode[-1])
+        output = args.output / "smoke" / f"stage{stage}"
+        command = [str(paths.python), "-m", "torch.distributed.run", "--standalone",
+                   "--nproc-per-node=8", "--module", "train.train_origin", "--stage", str(stage),
+                   "--modality", "vpt", "--manifest", str(protocol / "train.parquet"),
+                   "--val-manifest", str(protocol / "val.parquet"), "--output", str(output),
+                   "--limit", "32", "--workers", "0", "--global-batch-size", "16",
+                   "--batch-size", "2", "--max-steps", "1", "--min-steps", "1",
+                   "--eval-every", "1", "--val-loss-samples", "8", "--generation-eval-samples", "8"]
+        if stage == 2:
+            command += ["--init-checkpoint", (output.parent / "stage1/best_checkpoint.txt").read_text().strip()]
+    output.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7", TOKENIZERS_PARALLELISM="false",
+               HF_HUB_OFFLINE="1", PYTHONUNBUFFERED="1", OMP_NUM_THREADS="2",
+               OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    with (output / "console.log").open("x") as stream:
+        proc = subprocess.Popen(command, cwd=PROJECT_ROOT, env=env, stdin=subprocess.DEVNULL,
+                                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+    record = dict(pid=proc.pid, command=command, gpu_ids=list(range(8)), protocol=str(protocol),
+                  started_utc=datetime.now(timezone.utc).isoformat())
+    (output / "launch.json").write_text(json.dumps(record, indent=2) + "\n")
+    print(json.dumps(record))
 
 
-if __name__=='__main__':main()
+if __name__ == "__main__":
+    main()
