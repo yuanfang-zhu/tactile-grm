@@ -1,0 +1,19 @@
+{
+  "name": "my_robot_dataset",
+  "version": "v1",
+  "source_root": "/data4tb/yuanfang/datasets/my_robot_dataset/v1/raw",
+  "index": "/data4tb/yuanfang/datasets/my_robot_dataset/v1/index/episodes.parquet",
+  "split": {
+    "unit": "recording_group",
+    "seed": 20261205,
+    "train": 0.7,
+    "validation": 0.15,
+    "test": 0.15
+  },
+  "sampling": {
+    "strategy": "stratified_without_replacement",
+    "train_samples": 200000,
+    "validation_samples": 3000
+  },
+  "manifest_root": "/data4tb/yuanfang/datasets/my_robot_dataset/v1/manifests"
+}

@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# Machine-local paths and secrets
+configs/paths.local.json
+.env
+
+# Generated datasets and model artifacts belong outside the source repository
+/data/
+/checkpoints/
+/outputs/
+/runs
+/logs/
+/.validation
+/backups
+/controls
+tests/synthetic_fixture/
+
+# Runtime files
+*.log
+*.lock
+*.pid
+*.status
+*_report.json
