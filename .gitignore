@@ -1,7 +1,16 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
+.DS_Store
+.idea/
+.vscode/
+.venv/
+build/
+dist/
+*.egg-info/
 
 # Machine-local paths and secrets
 configs/paths.local.json
@@ -13,10 +22,23 @@ configs/paths.local.json
 /outputs/
 /runs
 /logs/
+/wandb/
+/tensorboard/
 /.validation
 /backups
 /controls
 tests/synthetic_fixture/
+
+# Large dataset and checkpoint formats
+*.arrow
+*.ckpt
+*.npy
+*.npz
+*.onnx
+*.parquet
+*.pt
+*.pth
+*.safetensors
 
 # Runtime files
 *.log
