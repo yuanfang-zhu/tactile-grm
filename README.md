@@ -137,6 +137,10 @@ blocks；训练位姿编码器、触觉编码器（VPT）、传感器投影，�
 | 推理消融 | - | 1-2h | V/VP/VPT 评估 |
 | 合计 | - | 约 20-24h | 以实际吞吐为准 |
 
+服务器当前若仍保留旧的 20 万条/Qwen3 `protocol.json`，正式 `train` 启动会主动拒绝。
+先重新运行 `python -m dataset.prepare_origin` 生成每阶段 10 万条 manifest，再运行
+`python -m dataset.validate_protocol`；验证文件必须与当前 protocol 完全一致。
+
 ```bash
 cd /data4tb/yuanfang/reproductions/tactile-grm
 source /data4tb/yuanfang/envs/tactile_grm/bin/activate

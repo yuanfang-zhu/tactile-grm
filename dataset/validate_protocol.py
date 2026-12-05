@@ -5,10 +5,13 @@ from collections import Counter
 from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
-from dataset.prepare_origin import V1,V2,OUT,KINDS,CONTRIBUTORS,NAMES,BAD_ZERO,write_json
+from dataset.prepare_origin import PATHS,V1,V2,OUT,KINDS,CONTRIBUTORS,NAMES,BAD_ZERO,write_json
 
 
 def main():
+    protocol=json.loads((OUT/'protocol.json').read_text())
+    assert protocol['samples_per_stage']==100000
+    assert protocol['model']==str(PATHS.model)
     split=json.loads((V1/'split_definition.json').read_text())
     episodes=json.loads((V1/'episodes.json').read_text())
     ep2split={eid:s for s,ids in split.items() for eid in ids}
@@ -74,6 +77,7 @@ def main():
                 buckets=set(table.filter(__import__('pyarrow').compute.equal(table['kind'],'standard'))['gap_bucket'].to_pylist())
                 assert buckets <= ({'long'} if stage==1 else {'short','medium'})
             result['manifests'][path.name]=dict(rows=len(table),counts=dict(counts),unique=True)
+    result['protocol']=protocol
     result['passed']=True
     write_json(OUT/'validation.json',result)
     print('VALIDATION_PASSED',flush=True)

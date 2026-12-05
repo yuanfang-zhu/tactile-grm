@@ -20,7 +20,12 @@ def main():
     args=parser.parse_args()
     RUNS.mkdir(parents=True,exist_ok=True)
     if args.mode=='train':
-        assert json.loads((PROTOCOL/'validation.json').read_text())['passed']
+        protocol=json.loads((PROTOCOL/'protocol.json').read_text())
+        validation=json.loads((PROTOCOL/'validation.json').read_text())
+        if protocol.get('samples_per_stage') != 100000 or protocol.get('model') != str(PATHS.model):
+            raise RuntimeError('Regenerate the 100k RoboBrain manifests before training')
+        if not validation.get('passed') or validation.get('protocol') != protocol:
+            raise RuntimeError('Re-run dataset.validate_protocol for the current manifests')
         for mod in ['vp','vpt']:
             assert (RUNS/f'smoke_{mod}/stage2/TRAINING_COMPLETE').exists()
     records=[]
